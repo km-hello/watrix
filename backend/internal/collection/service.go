@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"time"
 
 	"watrik/internal/database"
@@ -22,12 +23,13 @@ type Service struct {
 	fetch       func(context.Context) (meter.Snapshot, error)
 	gate        chan struct{}
 	now         func() time.Time
+	wait        func(context.Context, time.Duration) error
 	lastStarted time.Time
 }
 
 // New 使用同一抓取函数创建供启动、手动和定时任务共用的采集服务。
 func New(db *sql.DB, fetch func(context.Context) (meter.Snapshot, error)) *Service {
-	return &Service{db: db, fetch: fetch, gate: make(chan struct{}, 1), now: time.Now}
+	return &Service{db: db, fetch: fetch, gate: make(chan struct{}, 1), now: time.Now, wait: wait}
 }
 
 // Collect 执行指定类型的采集，将尝试和成功读数一并保存，并响应等待与抓取阶段的上下文取消。
@@ -35,13 +37,24 @@ func (s *Service) Collect(ctx context.Context, kind string) (*database.Reading, 
 	if kind != "startup" && kind != "manual" && kind != "scheduled" {
 		return nil, ErrInvalidKind
 	}
-	// 等待采集锁时也响应取消，避免已经离开的请求继续排队抓取。
-	select {
-	case s.gate <- struct{}{}:
-		defer func() { <-s.gate }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	if kind == "manual" {
+		// 自动采集重试可能持续数分钟，手动请求不能排队等待。
+		select {
+		case s.gate <- struct{}{}:
+		default:
+			return nil, ErrCooldown
+		}
+	} else {
+		select {
+		case s.gate <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	defer func() { <-s.gate }()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -71,6 +84,20 @@ func (s *Service) Collect(ctx context.Context, kind string) (*database.Reading, 
 	}
 	s.lastStarted = started
 	snapshot, fetchErr := s.fetch(ctx)
+	for retries := 0; kind != "manual" && fetchErr != nil && retries < 5; retries++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		code, _ := classifyError(fetchErr)
+		log.Printf("Watrix collection=%s retry=%d error=%s", kind, retries+1, code)
+		if err := s.wait(ctx, 30*time.Second); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		snapshot, fetchErr = s.fetch(ctx)
+	}
 	// 已取消的请求不再把抓取结果记作完成的采集尝试。
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -88,6 +115,17 @@ func (s *Service) Collect(ctx context.Context, kind string) (*database.Reading, 
 		return nil, ErrStorage
 	}
 	return reading, fetchErr
+}
+
+func wait(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // recordedBucket 返回已记录小时的结果；布尔值表示该小时是否已经完成一次尝试。

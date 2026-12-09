@@ -18,6 +18,7 @@ import (
 	"watrik/internal/meter"
 	"watrik/internal/notification"
 	"watrik/internal/scheduler"
+	"watrik/internal/stats"
 )
 
 // main 将启动或运行期的致命错误交给进程退出处理。
@@ -67,22 +68,36 @@ func run() error {
 	collectionDone := make(chan struct{})
 	go func() {
 		defer close(collectionDone)
-		if _, err := collector.Collect(collectionCtx, "startup"); err != nil && collectionCtx.Err() == nil {
-			logTaskError("startup_collection", err)
-		}
-		scheduler.New(func(ctx context.Context) error {
+		collectScheduled := func(ctx context.Context) error {
 			_, err := collector.Collect(ctx, "scheduled")
 			if ctx.Err() == nil {
 				logTaskError("scheduled_collection", err)
 			}
 			return err
-		}, func(ctx context.Context) error {
+		}
+		notify := func(ctx context.Context) error {
 			err := notifier.Tick(ctx, time.Now())
 			if ctx.Err() == nil {
 				logTaskError("notification", err)
 			}
 			return err
-		}).Run(collectionCtx)
+		}
+		started := time.Now()
+		if _, err := collector.Collect(collectionCtx, "startup"); err != nil && collectionCtx.Err() == nil {
+			logTaskError("startup_collection", err)
+		}
+		if collectionCtx.Err() != nil {
+			return
+		}
+		// 启动重试可能越过采集分钟，补采前先检查通知，避免连续两轮重试延迟通知。
+		if missedScheduledMinute(started, time.Now()) {
+			_ = notify(collectionCtx)
+			if collectionCtx.Err() != nil {
+				return
+			}
+			_ = collectScheduled(collectionCtx)
+		}
+		scheduler.New(collectScheduled, notify).Run(collectionCtx)
 	}()
 	defer func() {
 		cancelCollection()
@@ -105,6 +120,12 @@ func run() error {
 		}
 		return nil
 	}
+}
+
+// missedScheduledMinute 判断启动采集是否覆盖了当前小时已经结束的采集分钟。
+func missedScheduledMinute(start, end time.Time) bool {
+	return !end.Before(start) && end.UTC().Minute() != stats.ScheduledMinute &&
+		(start.UTC().Minute() == stats.ScheduledMinute || end.Truncate(time.Hour).After(start.Truncate(time.Hour)))
 }
 
 // logTaskError 仅记录固定的任务错误分类，避免原始错误泄露电表 URL 或通知凭据。
