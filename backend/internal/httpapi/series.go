@@ -26,8 +26,9 @@ type seriesPoint struct {
 }
 
 type seriesResponse struct {
-	Timezone string        `json:"timezone"`
-	Points   []seriesPoint `json:"points"`
+	Timezone    string        `json:"timezone"`
+	Granularity string        `json:"granularity"`
+	Points      []seriesPoint `json:"points"`
 }
 
 // seriesParameters 校验趋势范围与指标，缺省使用最近 24 小时的剩余电量。
@@ -48,13 +49,13 @@ func seriesParameters(raw string) (string, string, error) {
 	if value, exists := query["metric"]; exists {
 		metric = value[0]
 	}
-	if (rangeName != "24h" && rangeName != "7d" && rangeName != "30d") || (metric != "remaining" && metric != "consumption") {
+	if (rangeName != "24h" && rangeName != "7d" && rangeName != "30d" && rangeName != "12m") || (metric != "remaining" && metric != "consumption") {
 		return "", "", stats.ErrInvalidPeriod
 	}
 	return rangeName, metric, nil
 }
 
-// seriesHandler 按滚动小时或本地自然日组织趋势数据和质量标记。
+// seriesHandler 按滚动小时、本地自然日或自然月组织趋势数据和质量标记。
 func seriesHandler(db *sql.DB, location *time.Location, now func() time.Time) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -72,16 +73,21 @@ func seriesHandler(db *sql.DB, location *time.Location, now func() time.Time) ht
 		}
 		at := now().Truncate(time.Millisecond)
 		start := at.Add(-24 * time.Hour)
-		days := 0
+		periods := 0
+		granularity := "hour"
 		var civilStart time.Time
 		if rangeName != "24h" {
-			days = 7
+			periods, granularity = 7, "day"
 			if rangeName == "30d" {
-				days = 30
+				periods = 30
 			}
 			local := at.In(location)
-			// 7 天和 30 天包含今天，按自然日而非固定的 24 小时倍数回溯。
-			civilStart = time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1-days)
+			// 日范围包含今天，月范围包含本月，按自然日历回溯。
+			civilStart = time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1-periods)
+			if rangeName == "12m" {
+				periods, granularity = 12, "month"
+				civilStart = time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1-periods, 0)
+			}
 			start, _ = stats.CalendarBounds(civilStart.Year(), civilStart.Month(), civilStart.Day(), location)
 		}
 		readings, err := database.ReadingsForStats(r.Context(), db, start.UnixMilli(), at.UnixMilli())
@@ -108,16 +114,16 @@ func seriesHandler(db *sql.DB, location *time.Location, now func() time.Time) ht
 		}
 		rises, dailyRises := stats.ObservedRises(readings, previous, start, at, location)
 		var points []seriesPoint
-		if days == 0 {
+		if granularity == "hour" {
 			points, err = rollingPoints(readings, stats.Hourly(readings), rises, start, at, location, metric, unitPrice)
 		} else {
-			points, err = dailyPoints(readings, stats.Hourly(readings), dailyRises, civilStart, days, at, location, metric, unitPrice)
+			points, err = calendarPoints(readings, stats.Hourly(readings), dailyRises, civilStart, periods, granularity, at, location, metric, unitPrice)
 		}
 		if err != nil {
 			Error(w, 500, "statistics_error", "用电趋势暂不可用")
 			return
 		}
-		JSON(w, 200, seriesResponse{Timezone: location.String(), Points: points})
+		JSON(w, 200, seriesResponse{Timezone: location.String(), Granularity: granularity, Points: points})
 	}
 }
 
@@ -175,26 +181,41 @@ func rollingPoints(readings []database.Reading, intervals []stats.Interval, rise
 	return points, nil
 }
 
-// dailyPoints 按本地自然日生成每日最后定时余量或估算用量汇总。
-func dailyPoints(readings []database.Reading, intervals []stats.Interval, rises map[string]bool, civilStart time.Time, days int, now time.Time, location *time.Location, metric string, unitPrice *int64) ([]seriesPoint, error) {
-	// 每日余量取截至当日 24:00 的最后定时读数，按计划边界归属以免午夜采集延迟跨日。
+// calendarPoints 按本地自然日或自然月生成最后定时余量或估算用量汇总。
+func calendarPoints(readings []database.Reading, intervals []stats.Interval, rises map[string]bool, civilStart time.Time, periods int, granularity string, now time.Time, location *time.Location, metric string, unitPrice *int64) ([]seriesPoint, error) {
+	keyFormat := "2006-01-02"
+	if granularity == "month" {
+		keyFormat = "2006-01"
+		monthlyRises := make(map[string]bool)
+		for day, rose := range rises {
+			monthlyRises[day[:7]] = monthlyRises[day[:7]] || rose
+		}
+		rises = monthlyRises
+	}
+	// 余量按计划边界归属，午夜采集延迟仍计入前一日或前一月。
 	lastScheduled := make(map[string]database.Reading)
 	for _, reading := range readings {
 		at := time.UnixMilli(reading.CollectedAtMS)
 		if reading.Kind == "scheduled" && reading.HourBucketMS != nil && !at.After(now) {
 			day := time.UnixMilli(*reading.HourBucketMS).Add(-time.Nanosecond)
-			lastScheduled[day.In(location).Format("2006-01-02")] = reading
+			lastScheduled[day.In(location).Format(keyFormat)] = reading
 		}
 	}
-	points := make([]seriesPoint, 0, days)
-	for day := 0; day < days; day++ {
-		civil := civilStart.AddDate(0, 0, day)
+	points := make([]seriesPoint, 0, periods)
+	for period := 0; period < periods; period++ {
+		civil := civilStart.AddDate(0, 0, period)
+		if granularity == "month" {
+			civil = civilStart.AddDate(0, period, 0)
+		}
 		start, end := stats.CalendarBounds(civil.Year(), civil.Month(), civil.Day(), location)
+		if granularity == "month" {
+			start, end = stats.MonthBounds(start, location)
+		}
 		// 某些时区可能跳过整个自然日，该日期没有真实时间范围。
 		if start.Equal(end) {
 			continue
 		}
-		key := civil.Format("2006-01-02")
+		key := civil.Format(keyFormat)
 		point := seriesPoint{Timestamp: start.UTC(), Quality: "missing", Reason: "gap", Recharge: rises[key]}
 		if metric == "remaining" {
 			if reading, exists := lastScheduled[key]; exists {
@@ -216,7 +237,7 @@ func dailyPoints(readings []database.Reading, intervals []stats.Interval, rises 
 			if summary.Quality == "complete" {
 				point.Reason = ""
 			} else {
-				// 用量不完整时保留充值原因；覆盖率仍描述该日整体的数据完整度。
+				// 用量不完整时保留充值原因；覆盖率仍描述该时段整体的数据完整度。
 				for _, interval := range intervals {
 					at := time.UnixMilli(interval.EndedAtMS)
 					if interval.EndBucketMS == nil {

@@ -12,7 +12,12 @@ import type { Series, SeriesMetric, SeriesPoint, SeriesRange } from '../types/ap
 use([LineChart, BarChart, GridComponent, LegendComponent, TooltipComponent, MarkPointComponent, AriaComponent, CanvasRenderer])
 const props = defineProps<{ series: Record<SeriesMetric, Series> | null; loading: boolean; error: string | null }>()
 const range = defineModel<SeriesRange>('range', { required: true })
+const hourly = computed(() => props.series?.remaining.granularity === 'hour')
+const monthly = computed(() => props.series?.remaining.granularity === 'month')
 const selected = ref<Record<SeriesMetric, boolean>>({ remaining: true, consumption: true })
+watch(() => range.value === '12m', isMonthly => {
+  selected.value = { remaining: !isMonthly, consumption: true }
+}, { immediate: true })
 const metrics = [
   { key: 'remaining', label: '剩余电量', color: '#278263' },
   { key: 'consumption', label: '估算用电', color: '#AFD3BE' },
@@ -21,7 +26,7 @@ const shown = computed(() => metrics.filter(metric => selected.value[metric.key]
   const points = props.series?.[metric.key].points ?? []
   const valid = points.filter(point => point.value !== null)
   // 手动采集不计入应采区间，避免刷新次数稀释缺失占比。
-  const total = metric.key === 'remaining' && range.value === '24h' ? points.filter(point => point.kind === 'scheduled').length : points.length
+  const total = metric.key === 'remaining' && hourly.value ? points.filter(point => point.kind === 'scheduled').length : points.length
   const missing = points.filter(point => point.value === null).length
   const partial = points.filter(point => point.quality === 'partial').length
   const recharge = points.filter(point => point.recharge).length
@@ -31,13 +36,15 @@ const shown = computed(() => metrics.filter(metric => selected.value[metric.key]
 const selectorLabel = computed(() => shown.value.length === 2 ? '全部指标' : shown.value[0]?.label ?? '选择指标')
 const validPoints = computed(() => shown.value.flatMap(metric => metric.valid))
 const points = computed(() => shown.value.flatMap(metric => metric.points))
-const qualityUnit = computed(() => range.value === '24h' ? '区间' : '天数')
+const qualityUnit = computed(() => hourly.value ? '区间' : monthly.value ? '月份' : '天数')
+const availableLabel = computed(() => hourly.value ? '有效区间' : monthly.value ? '可用月份' : '可用天数')
+const rechargeUnit = computed(() => hourly.value ? '处' : monthly.value ? '个月' : '天')
 function qualityRatio(count: number, total: number): string {
   const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 }).format(total ? count / total : 0)
   return `${count} / ${total}（${percent}）`
 }
 const description = computed(() => shown.value.length ? shown.value.map(metric =>
-  `${metric.label}趋势，${range.value === '24h' ? '有效区间' : '可用天数'}：${qualityRatio(metric.total - metric.missing, metric.total)}，缺失${qualityUnit.value}：${qualityRatio(metric.missing, metric.total)}，可用数据点：${metric.valid.length}，充值变化：${metric.recharge} ${range.value === '24h' ? '处' : '天'}`,
+  `${metric.label}趋势，${availableLabel.value}：${qualityRatio(metric.total - metric.missing, metric.total)}，缺失${qualityUnit.value}：${qualityRatio(metric.missing, metric.total)}，可用数据点：${metric.valid.length}，充值变化：${metric.recharge} ${rechargeUnit.value}`,
 ).join('；') : '选择指标查看趋势')
 const emptyMessage = computed(() => !shown.value.length ? '选择指标查看趋势' : props.error || (props.loading ? '正在加载趋势' : '暂无可用趋势数据'))
 const qualityOpen = ref(false)
@@ -72,14 +79,19 @@ function pointTooltip(params: unknown): string {
   const timezone = props.series?.remaining.timezone
   if (!entries.length || !timezone) return ''
   const sameTime = entries.every(entry => entry.point.timestamp === entries[0]!.point.timestamp)
-  const lines = sameTime ? [formatTimestamp(entries[0]!.point.timestamp, timezone, range.value === '24h')] : []
+  const lines = sameTime ? [pointTime(entries[0]!.point.timestamp, timezone)] : []
   for (const { metric, point, marker } of entries) {
-    if (!sameTime) lines.push(formatTimestamp(point.timestamp, timezone, range.value === '24h'))
+    if (!sameTime) lines.push(pointTime(point.timestamp, timezone))
     lines.push(`${marker} ${metric.label}  ${point.value === null ? '—' : formatNumber(point.value)} kWh · ¥${point.amount_yuan ?? '—'}`)
     if (point.reason === 'recharge_or_adjustment' || point.recharge) lines.push('充值变化或余额调整')
     if (point.coverage !== undefined) lines.push(`有效区间：${point.valid_intervals ?? 0} / ${point.expected_intervals ?? 0}（${Math.round(point.coverage * 100)}%）`)
   }
   return lines.join('\n')
+}
+
+function pointTime(timestamp: string, timezone: string): string {
+  if (!monthly.value) return formatTimestamp(timestamp, timezone, hourly.value)
+  return new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, year: 'numeric', month: 'long' }).format(new Date(timestamp))
 }
 
 function renderChart() {
@@ -102,10 +114,10 @@ function renderChart() {
     },
     xAxis: {
       type: 'time', show: visible, min: firstTime === lastTime && lastTime !== undefined ? lastTime - 3600000 : firstTime, max: lastTime,
-      splitNumber: range.value === '24h' ? 4 : 5,
+      splitNumber: hourly.value ? 4 : 5,
       axisLabel: { color: '#617167', hideOverlap: true, formatter: (value: number) => {
         if (!timezone) return '—'
-        return new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, ...(range.value === '24h' ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } as const : { month: 'numeric', day: 'numeric' } as const) }).format(new Date(value))
+        return new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, ...(hourly.value ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } as const : monthly.value ? { year: 'numeric', month: 'numeric' } as const : { month: 'numeric', day: 'numeric' } as const) }).format(new Date(value))
       } },
       axisLine: { lineStyle: { color: '#E7EDE9' } }, axisTick: { show: false }, splitLine: { show: false },
     },
@@ -163,10 +175,10 @@ onUnmounted(() => {
           <div class="trend-quality-detail">
             <div v-for="metric in shown" :key="metric.key" class="trend-quality-metric">
               <strong>{{ metric.label }}</strong>
-              <p>{{ range === '24h' ? '有效区间' : '可用天数' }}：{{ qualityRatio(metric.total - metric.missing, metric.total) }}</p>
+              <p>{{ availableLabel }}：{{ qualityRatio(metric.total - metric.missing, metric.total) }}</p>
               <p v-if="metric.missing">缺失{{ qualityUnit }}：{{ qualityRatio(metric.missing, metric.total) }}</p>
-              <p v-if="metric.waiting && range === '24h'">可用数据点：{{ metric.valid.length }}</p>
-              <p v-if="metric.recharge">充值变化：{{ metric.recharge }} {{ range === '24h' ? '处' : '天' }}</p>
+              <p v-if="metric.waiting && hourly">可用数据点：{{ metric.valid.length }}</p>
+              <p v-if="metric.recharge">充值变化：{{ metric.recharge }} {{ rechargeUnit }}</p>
             </div>
           </div>
         </NPopover>
@@ -183,7 +195,7 @@ onUnmounted(() => {
           </div>
         </NPopover>
         <NRadioGroup v-model:value="range" class="trend-range" name="trend-range" aria-label="趋势时间范围" :theme-overrides="{ buttonHeightMedium: '32px', fontSizeMedium: '13px', buttonColorActive: '#EAF4EE', buttonTextColorActive: '#226E54' }">
-          <NRadioButton value="24h">24小时</NRadioButton><NRadioButton value="7d">7天</NRadioButton><NRadioButton value="30d">30天</NRadioButton>
+          <NRadioButton value="24h">24小时</NRadioButton><NRadioButton value="7d">7天</NRadioButton><NRadioButton value="30d">30天</NRadioButton><NRadioButton value="12m">12个月</NRadioButton>
         </NRadioGroup>
       </div>
     </div>

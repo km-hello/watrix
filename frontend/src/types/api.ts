@@ -33,7 +33,7 @@ export interface Dashboard {
   low: { is_low: boolean }
 }
 
-export type SeriesRange = '24h' | '7d' | '30d'
+export type SeriesRange = '24h' | '7d' | '30d' | '12m'
 export type SeriesMetric = 'remaining' | 'consumption'
 
 /** 趋势数据点；value 为 null 表示缺失或不可估算，不能作为零用电。 */
@@ -54,6 +54,7 @@ export interface SeriesPoint {
 
 /** 后端已完成聚合的趋势序列，前端只负责显示。 */
 export interface Series {
+  granularity: 'hour' | 'day' | 'month'
   timezone: string
   points: SeriesPoint[]
 }
